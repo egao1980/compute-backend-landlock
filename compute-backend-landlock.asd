@@ -1,7 +1,7 @@
 (defsystem "compute-backend-landlock"
   :version "0.1.0"
   :description "Confining compute-protocol backend for Linux: bubblewrap when installed, else a Landlock trampoline (Landlock + seccomp + user/mount/net namespaces)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   ;; No foreign library: the in-image ABI probe and the trampoline use
   ;; sb-alien into libc (syscall, prctl, setrlimit, mount, execve). bwrap runs
