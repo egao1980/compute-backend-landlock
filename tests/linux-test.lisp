@@ -281,20 +281,60 @@ print('connected')")
              (ok (not (search "opened" (sc:sandbox-result-stdout r)))
                  (format nil "read ~(~a~): ~a not opened" read slave)))))))))
 
-(deflinux command-runs-in-a-new-session
-  ;; #5: the command is not in the launcher's session, so it cannot reach the launcher's
-  ;; controlling terminal (no TIOCSTI into it).
-  #-(and sbcl unix) (skip "getsid through sb-alien")
-  #+(and sbcl unix)
+(defparameter +ctty-harness+
+  "import os, pty, sys
+argv = open(sys.argv[1], 'rb').read().split(b'\\0')[:-1]
+env = dict(e.split(b'=', 1) for e in open(sys.argv[2], 'rb').read().split(b'\\0')[:-1])
+pid, fd = pty.fork()
+if pid == 0:
+    p = os.fork()
+    if p == 0:
+        if sys.argv[3] == 'pgrp':
+            os.setpgid(0, 0)
+        os.execve(argv[0], argv, env)
+    _, st = os.waitpid(p, 0)
+    os._exit(os.waitstatus_to_exitcode(st))
+out = b''
+while True:
+    try:
+        d = os.read(fd, 4096)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors='replace'))"
+  "Python: run the launch argv (file 1, NUL-separated) with exactly the env (file 2) in a
+session whose controlling terminal is a fresh pty, as a non-leader (\"plain\") or as a
+process-group leader (\"pgrp\", what process-protocol's process groups make); print what
+it wrote on the pty.")
+
+(defun write-nul-separated (path strings)
+  (with-open-file (s path :direction :output :if-exists :supersede :external-format :utf-8)
+    (dolist (x strings)
+      (write-string x s)
+      (write-char (code-char 0) s))))
+
+(deflinux command-has-no-controlling-terminal
+  ;; #5: the launcher's controlling terminal does not reach the command (no TIOCSTI into
+  ;; it): setsid, or TIOCNOTTY for a process-group leader. tty_nr in /proc/self/stat
+  ;; is 0 without a controlling terminal.
   (if (not (python3))
-      (skip "no /usr/bin/python3")
-      (let ((ours (sb-alien:alien-funcall
-                   (sb-alien:extern-alien "getsid" (function sb-alien:int sb-alien:int)) 0)))
-        (with-mechanisms (b)
-          (with-tree (root)
-            (let* ((r (sc:run-confined b (area-confinement root :read :system :deny-read nil)
-                                       '("/usr/bin/python3" "-c" "import os; print(os.getsid(0))")))
-                   (theirs (parse-integer (sc:sandbox-result-stdout r) :junk-allowed t)))
-              (ok (and theirs (/= theirs ours))
-                  (format nil "session ~a, the launcher's ~a ~a" theirs ours
-                          (sc:sandbox-result-stderr r)))))))))
+      (skip "no /usr/bin/python3 for the pty harness")
+      (with-mechanisms (b)
+        (with-tree (root)
+          (sc:with-confined-launch (l b (area-confinement root :read :all :deny-read nil)
+                                      '("/bin/sh" "-c" "echo tty=$(cut -d' ' -f7 /proc/self/stat)"))
+            (let ((argv-file (uiop:native-namestring (sub root "argv")))
+                  (env-file (uiop:native-namestring (sub root "env"))))
+              (write-nul-separated argv-file (sc:confined-launch-argv l))
+              (write-nul-separated env-file (mapcar (lambda (e) (format nil "~a=~a" (car e) (cdr e)))
+                                                    (sc:confined-launch-env l)))
+              (dolist (mode '("plain" "pgrp"))
+                (let ((out (uiop:run-program (list "/usr/bin/python3" "-c" +ctty-harness+
+                                                   argv-file env-file mode)
+                                             :directory (sc:confined-launch-directory l)
+                                             :output :string :error-output :output
+                                             :ignore-error-status t)))
+                  (ok (search "tty=0" out) (format nil "~a: ~a" mode out))))))))))
