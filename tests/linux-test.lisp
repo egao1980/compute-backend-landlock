@@ -282,14 +282,19 @@ print('connected')")
                  (format nil "read ~(~a~): ~a not opened" read slave)))))))))
 
 (deflinux command-runs-in-a-new-session
-  ;; #5: no controlling terminal is inherited (no TIOCSTI into the launcher's terminal).
+  ;; #5: the command is not in the launcher's session, so it cannot reach the launcher's
+  ;; controlling terminal (no TIOCSTI into it).
+  #-sbcl (skip "getsid through sb-alien")
+  #+sbcl
   (if (not (python3))
       (skip "no /usr/bin/python3")
-      (with-mechanisms (b)
-        (with-tree (root)
-          (let ((r (sc:run-confined b (area-confinement root :read :system :deny-read nil)
-                                    '("/usr/bin/python3" "-c"
-                                      "import os; print(os.getsid(0) == os.getpid())"))))
-            (ok (equal (format nil "True~%") (sc:sandbox-result-stdout r))
-                (format nil "session leader: ~s ~a" (sc:sandbox-result-stdout r)
-                        (sc:sandbox-result-stderr r))))))))
+      (let ((ours (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "getsid" (function sb-alien:int sb-alien:int)) 0)))
+        (with-mechanisms (b)
+          (with-tree (root)
+            (let* ((r (sc:run-confined b (area-confinement root :read :system :deny-read nil)
+                                       '("/usr/bin/python3" "-c" "import os; print(os.getsid(0))")))
+                   (theirs (parse-integer (sc:sandbox-result-stdout r) :junk-allowed t)))
+              (ok (and theirs (/= theirs ours))
+                  (format nil "session ~a, the launcher's ~a ~a" theirs ours
+                          (sc:sandbox-result-stderr r)))))))))

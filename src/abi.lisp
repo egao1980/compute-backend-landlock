@@ -113,16 +113,18 @@ LANDLOCK-ERROR). NIL → 0."
 
 (defun landlock-rights-for (abi kind &key file)
   "The rights a rule of KIND grants under ABI, in +LANDLOCK-FS-RIGHTS+ order.
-KIND :READ → +LANDLOCK-READ-RIGHTS+; :WRITE → every right ABI handles; :DEVICE →
-:READ-FILE :WRITE-FILE :TRUNCATE :IOCTL-DEV. Each is cut to what ABI handles, and with
-FILE true (the entry is not a directory) to +LANDLOCK-FILE-RIGHTS+."
+KIND :READ → +LANDLOCK-READ-RIGHTS+; :LIST → :READ-DIR (list directories, open no
+file); :WRITE → every right ABI handles; :DEVICE → :READ-FILE :WRITE-FILE :TRUNCATE
+:IOCTL-DEV. Each is cut to what ABI handles, and with FILE true (the entry is not a
+directory) to +LANDLOCK-FILE-RIGHTS+."
   (let* ((handled (abi-fs-access abi))
          (base (case kind
                  (:read +landlock-read-rights+)
+                 (:list '(:read-dir))
                  (:write handled)
                  (:device '(:read-file :write-file :truncate :ioctl-dev))
                  (t (error 'landlock-error
-                           :message (format nil "rule kind ~s: want :read, :write or :device"
+                           :message (format nil "rule kind ~s: want :read, :list, :write or :device"
                                             kind))))))
     (remove-if-not (lambda (right)
                      (and (member right base)
