@@ -34,8 +34,9 @@
 (deftest-parametrize mechanism-features-table
     ((host mechanism expected)
      :ids ("full-bwrap" "full-landlock" "abi3-bwrap-no-ports" "restricted-landlock"
-           "restricted-bwrap" "abi1-bare" "abi0-bwrap" "abi0-landlock" "not-linux"
-           "bwrap-unusable" "userns-no-seccomp")
+           "restricted-bwrap" "abi1-bare" "abi2-landlock" "abi3-landlock" "abi0-bwrap"
+           "abi0-landlock" "not-linux" "bwrap-unusable" "userns-no-seccomp"
+           "bwrap-no-seccomp")
      ((full-host) :bwrap (append '(:filesystem :read-system :deny-read :network-none
                                    :network-allow :network-ports) +all-limits+))
      ((full-host) :landlock (append '(:filesystem :read-system :deny-read :network-none
@@ -45,26 +46,33 @@
      ((restricted-host) :landlock (append '(:filesystem :read-system :network-none
                                             :network-allow :network-ports) +all-limits+))
      ((restricted-host) :bwrap nil)
-     ((host :landlock-abi 1) :landlock (append '(:filesystem :read-system :network-allow)
-                                               +all-limits+))
+     ;; Below ABI 3 truncate(2) is not confined: no :landlock mechanism at all (#4).
+     ((host :landlock-abi 1) :landlock nil)
+     ((host :landlock-abi 2 :user-namespaces-p t :seccomp-p t) :landlock nil)
+     ((host :landlock-abi 3 :user-namespaces-p t :seccomp-p t) :landlock
+      (append '(:filesystem :read-system :deny-read :network-none :network-allow) +all-limits+))
      ((full-host :abi 0) :bwrap (append '(:filesystem :read-system :deny-read :network-none
                                           :network-allow) +all-limits+))
      ((full-host :abi 0) :landlock nil)
      ((host :linux-p nil :landlock-abi 6 :bwrap "/usr/bin/bwrap" :bwrap-usable-p t
             :user-namespaces-p t :seccomp-p t) :bwrap nil)
      ((host :landlock-abi 6 :bwrap "/usr/bin/bwrap" :seccomp-p t) :bwrap nil)
-     ((host :landlock-abi 2 :user-namespaces-p t) :landlock
-      (append '(:filesystem :read-system :deny-read :network-none :network-allow) +all-limits+)))
+     ;; :NETWORK-NONE refuses Unix sockets with seccomp, so it needs seccomp (#3).
+     ((host :landlock-abi 3 :user-namespaces-p t) :landlock
+      (append '(:filesystem :read-system :deny-read :network-allow) +all-limits+))
+     ((host :landlock-abi 6 :bwrap "/usr/bin/bwrap" :bwrap-usable-p t :user-namespaces-p t)
+      :bwrap (append '(:filesystem :read-system :deny-read :network-allow) +all-limits+)))
   (ok (equal expected (mechanism-features mechanism host)))
   (ok (not (member :network-hosts (mechanism-features mechanism host))) "never host rules"))
 
 (deftest-parametrize mechanism-unavailable-reasons
     ((host mechanism word)
-     :ids ("not-linux" "no-bwrap" "bwrap-unusable" "abi0")
+     :ids ("not-linux" "no-bwrap" "bwrap-unusable" "abi0" "abi2-truncate")
      ((host :linux-p nil :landlock-abi 6) :landlock "Linux")
      ((restricted-host) :bwrap "bwrap")
      ((host :bwrap "/usr/bin/bwrap") :bwrap "usable")
-     ((host :landlock-abi 0) :landlock "ABI"))
+     ((host :landlock-abi 0) :landlock "ABI")
+     ((host :landlock-abi 2 :user-namespaces-p t :seccomp-p t) :landlock "truncate"))
   (multiple-value-bind (ok reason) (mechanism-available-p mechanism host)
     (ok (null ok))
     (ok (and (stringp reason) (search word reason)) reason)))

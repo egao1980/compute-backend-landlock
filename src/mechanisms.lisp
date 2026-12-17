@@ -8,19 +8,23 @@
 ;;;   (ro-bind / or the read set, binds for the writable set, a mode-0000
 ;;;   read-only tmpfs or /dev/null over deny-read entries), --unshare-net for
 ;;;   :NONE, --unshare-pid --die-with-parent, --new-session. When the confinement
-;;;   needs what bwrap cannot do (limits, a port allowlist) the trampoline is
-;;;   chained inside it with :FILESYSTEM NIL (CHAIN-TRAMPOLINE-P).
+;;;   needs what bwrap cannot do (limits, a port allowlist, the Unix socket
+;;;   filter of every NETWORK but :ALLOW) the trampoline is chained inside it
+;;;   with :FILESYSTEM NIL (CHAIN-TRAMPOLINE-P).
 ;;;     available: Linux, bwrap on PATH and usable.
-;;;     features: :FILESYSTEM :READ-SYSTEM :DENY-READ :NETWORK-NONE :NETWORK-ALLOW,
-;;;       :NETWORK-PORTS when ABI ≥ 4 and seccomp, the four limits.
+;;;     features: :FILESYSTEM :READ-SYSTEM :DENY-READ :NETWORK-ALLOW, :NETWORK-NONE
+;;;       with seccomp, :NETWORK-PORTS when ABI ≥ 4 and seccomp, the four limits.
 ;;; :LANDLOCK (rank 10) — the trampoline alone: Landlock for the filesystem
 ;;;   (an allow-list: read rules, write rules), user + mount namespaces for
 ;;;   deny-read, a net namespace or seccomp for :NONE, Landlock TCP rules +
 ;;;   seccomp (UDP) for ports, setrlimit for limits.
-;;;     available: Linux and ABI ≥ 1.
+;;;     available: Linux and ABI ≥ 3 (below 3 truncate(2) is not confined, #4).
 ;;;     features: :FILESYSTEM :READ-SYSTEM :NETWORK-ALLOW always; :DENY-READ with
-;;;       user namespaces; :NETWORK-NONE with user namespaces or seccomp;
-;;;       :NETWORK-PORTS when ABI ≥ 4 and seccomp; the four limits.
+;;;       user namespaces; :NETWORK-NONE with seccomp; :NETWORK-PORTS when ABI ≥ 4
+;;;       and seccomp; the four limits.
+;;; Every NETWORK but :ALLOW refuses socket(AF_UNIX) with seccomp: neither a net
+;;; namespace nor Landlock stops connect(2) to a socket file (#3). Seatbelt
+;;; does the same (Unix sockets only with network*).
 ;;; :NETWORK-HOSTS is never offered (a filtering proxy, not in R4d).
 ;;; Features are listed in +CONFINEMENT-FEATURES+ order.
 ;;;
@@ -55,9 +59,15 @@ string saying why (\"not Linux\", \"bwrap not found\", \"bwrap not usable …\",
                                     (host-bwrap host))))
                (t (values t nil))))
         ((eq mechanism :landlock)
-         (if (plusp (host-landlock-abi host))
-             (values t nil)
-             (values nil "Landlock ABI 0 (the kernel has no Landlock, or it is not in the LSM list)")))))
+         (let ((abi (host-landlock-abi host)))
+           (cond ((zerop abi)
+                  (values nil "Landlock ABI 0 (the kernel has no Landlock, or it is not in the LSM list)"))
+                 ((< abi 3)
+                  ;; truncate(2) is a Landlock right from ABI 3 only: below it any file the
+                  ;; user may write could be emptied outside WRITABLE (#4).
+                  (values nil (format nil "Landlock ABI ~d < 3: truncate(2) outside WRITABLE ~
+                                  is not confined (kernel 6.2 or later)" abi)))
+                 (t (values t nil)))))))
 
 (defun %ports-p (host)
   "Port allowlists: Landlock TCP rules (ABI ≥ 4) plus the seccomp filter for UDP/raw."
@@ -71,11 +81,11 @@ it is not available there."
   (let ((have (append '(:filesystem :read-system :network-allow
                         :cpu-limit :memory-limit :file-size-limit :process-limit)
                       (ecase mechanism
-                        (:bwrap '(:deny-read :network-none))
-                        (:landlock
-                         (append (when (%userns-p host) '(:deny-read))
-                                 (when (or (%userns-p host) (%seccomp-p host))
-                                   '(:network-none)))))
+                        (:bwrap '(:deny-read))
+                        (:landlock (when (%userns-p host) '(:deny-read))))
+                      ;; :NONE refuses Unix-domain sockets with the seccomp filter on both mechanisms
+                      ;; (#3): neither a net namespace nor Landlock stops connect(2) to a socket file.
+                      (when (%seccomp-p host) '(:network-none))
                       (when (%ports-p host) '(:network-ports)))))
     (remove-if-not (lambda (feature) (member feature have)) sc:+confinement-features+)))
 

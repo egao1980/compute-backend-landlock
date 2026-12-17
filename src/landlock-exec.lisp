@@ -89,10 +89,20 @@
 (defconstant +ms-private+ #x40000)
 
 (defconstant +o-wronly+  #x1)
+
+(defconstant +o-rdwr+    #x2)
+
+(defconstant +o-noctty+  #x100)
 (defconstant +o-cloexec+ #x80000)
 (defconstant +o-path+    #x200000)
 
 (defconstant +enoent+ 2)
+
+(defconstant +enxio+ 6)
+
+(defconstant +ebadfd+ 77)
+
+(defconstant +tiocnotty+ #x5422)
 
 (defconstant +pr-set-seccomp+ 22)
 (defconstant +pr-set-no-new-privs+ 38)
@@ -112,6 +122,8 @@
 
 (defconstant +sig-setmask+ 2)
 (defconstant +sigpipe+ 13)
+
+(defconstant +af-unix+ 1)
 
 (defconstant +af-inet+ 2)
 (defconstant +af-inet6+ 10)
@@ -149,6 +161,14 @@
 (define-libc %sigprocmask "sigprocmask" sb-alien:int how set oldset)
 (define-libc %signal "signal" sb-alien:unsigned-long signum handler)
 (define-libc %execvp "execvp" sb-alien:int file argv)
+
+(define-libc %setsid "setsid" sb-alien:int)
+
+(define-libc %getsid "getsid" sb-alien:int pid)
+
+(define-libc %getpid "getpid" sb-alien:int)
+
+(define-libc %ioctl "ioctl" sb-alien:int fd request arg)
 
 (defun strerror (errno)
   (sb-alien:alien-funcall
@@ -255,8 +275,11 @@
                                         (second insn))))
                         (incf pc))))))
 
-(defun filter-program (mode arch)
-  "The BPF program for network MODE (:SECCOMP or :PORTS) on ARCH."
+(defun filter-program (mode arch &key deny-unix)
+  "The BPF program for network MODE on ARCH: :SECCOMP (no inet sockets), :PORTS (TCP
+only) or :OPEN (inet left to the net namespace or allowed). DENY-UNIX: socket(AF_UNIX)
+fails with EACCES too (#3: Landlock and net namespaces leave connect(2) to a socket file
+open). socketpair(2) stays allowed: it reaches no other process."
   (let ((a (rest (assoc arch +arches+))))
     (unless a (fail "no seccomp numbers for architecture ~s" arch))
     (append
@@ -268,7 +291,10 @@
      `((:jeq ,(getf a :io-uring-setup) :eperm nil)
        (:jeq ,(getf a :socket) nil :allow)
        (:ld 16))                                 ; args[0]: domain
+     (when deny-unix
+       `((:jeq ,+af-unix+ :eacces nil)))
      (ecase mode
+       (:open '())                               ; falls through to :allow
        (:seccomp
         `((:jeq ,+af-inet+ :eacces nil)
           (:jeq ,+af-inet6+ :eacces nil)
@@ -289,9 +315,9 @@
        (:label :eperm) (:ret ,(logior +ret-errno+ +eperm+))
        (:label :kill) (:ret ,+ret-kill-process+)))))
 
-(defun build-fprog (mode arch)
+(defun build-fprog (mode arch &key deny-unix)
   "struct sock_fprog for the filter → its address."
-  (let* ((insns (assemble (filter-program mode arch)))
+  (let* ((insns (assemble (filter-program mode arch :deny-unix deny-unix)))
          (n (length insns))
          (filter (buffer (* 8 n)))
          (fprog (buffer 16)))
@@ -322,6 +348,7 @@
   abi rules unshare masks network scopes rlimits argv argv0
   uid-map gid-map deny setgroups uid-map-path gid-map-path
   root none tmpfs mode-0000 dev-null
+  new-session dev-tty
   fprog ruleset-attr ruleset-size rule-attr port-attr rlimit sigset)
 
 (defun prepare (plan command)
@@ -331,8 +358,11 @@
          (rules (getf plan :rules))
          (ports (and (consp network) (eq (first network) :ports) (rest network)))
          (unshare (getf plan :unshare))
+         (unix (getf plan :unix-sockets :deny))
          (arch (image-arch)))
     (unless command (fail "no command after --"))
+    (unless (member unix '(:allow :deny))
+      (fail "unix-sockets ~s" unix))
     (unless (or (member network '(:allow :namespace :seccomp)) (consp network))
       (fail "network ~s" network))
     (when (and (eq network :namespace) (not (member :net unshare)))
@@ -350,9 +380,12 @@
               :argv (c-argv command)
               :argv0 (c-string (first command))
               :rules (loop for (ns . rights) in rules
-                           collect (cons (c-string ns) (mask-of rights +fs-rights+)))
+                           collect (list (c-string ns) (mask-of rights +fs-rights+) ns))
               :masks (loop for (kind ns) in (getf plan :masks)
                            collect (list (ecase kind ((:tmpfs :null) kind)) (c-string ns) ns)))))
+      (when (getf plan :new-session)
+        (setf (prepared-new-session p) t
+              (prepared-dev-tty p) (c-string "/dev/tty")))
       (when unshare
         (let ((uid (%getuid)) (gid (%getgid)))
           (multiple-value-bind (a n) (c-string (format nil "~d ~d 1~%" uid uid))
@@ -369,8 +402,10 @@
                 (prepared-tmpfs p) (c-string "tmpfs")
                 (prepared-mode-0000 p) (c-string "mode=0000")
                 (prepared-dev-null p) (c-string "/dev/null"))))
-      (when (or (eq network :seccomp) ports)
-        (setf (prepared-fprog p) (build-fprog (if ports :ports :seccomp) arch)))
+      (when (or (eq network :seccomp) ports (eq unix :deny))
+        (setf (prepared-fprog p)
+              (build-fprog (cond (ports :ports) ((eq network :seccomp) :seccomp) (t :open)) arch
+                           :deny-unix (eq unix :deny))))
       (when (and (plusp abi) (or rules ports scopes))
         (let ((attr (buffer 24)))
           (poke attr 0 8 (if rules (handled-fs-mask abi) 0))
@@ -457,6 +492,21 @@
                                      (logior +ms-remount+ +ms-bind+ +ms-rdonly+ locked) 0)
                              "remount read-only")))))))))
 
+(defun commit-new-session (p)
+  "No controlling terminal for the command, so no TIOCSTI into the launcher's terminal
+\(#5): setsid(2). A process-group leader cannot: when it already leads its own session
+\(a pty launcher made it, compute-protocol's TERMINAL) that stays; else it gives up its
+controlling terminal with TIOCNOTTY (none: /dev/tty is ENXIO, nothing to do)."
+  (with-step ("setsid")
+    (when (and (= -1 (%setsid)) (/= (%getsid 0) (%getpid)))
+      (let ((fd (%open (prepared-dev-tty p) (logior +o-rdwr+ +o-noctty+ +o-cloexec+) 0)))
+        (if (= fd -1)
+            (let ((errno (sb-alien:get-errno)))
+              (unless (= errno +enxio+)
+                (fail "open /dev/tty: ~a (errno ~d)" (strerror errno) errno)))
+            (unwind-protect (check (%ioctl fd +tiocnotty+ 0) "ioctl(TIOCNOTTY)")
+              (%close fd)))))))
+
 (defun commit-rlimits (p)
   (let ((buf (prepared-rlimit p)))
     (loop for (key . value) in (prepared-rlimits p)
@@ -477,19 +527,25 @@
                                     (prepared-ruleset-size p) 0 0)
                           "landlock_create_ruleset"))
           (attr (prepared-rule-attr p)))
-      (loop for (path . rights) in (prepared-rules p)
+      (loop for (path rights ns) in (prepared-rules p)
             do (let ((fd (%open path (logior +o-path+ +o-cloexec+) 0)))
                  (if (= fd -1)
                      (let ((errno (sb-alien:get-errno)))
                        (unless (= errno +enoent+)   ; a rule whose path is gone: skipped
-                         (fail "open rule path: ~a (errno ~d)" (strerror errno) errno)))
+                         (fail "open rule path ~a: ~a (errno ~d)" ns (strerror errno) errno)))
                      (unwind-protect
                           (progn
                             (poke attr 0 8 rights)
                             (poke attr 8 4 fd)
-                            (check (%syscall +sys-landlock-add-rule+ ruleset
-                                             +landlock-rule-path-beneath+ attr 0)
-                                   "landlock_add_rule (path)"))
+                            (when (= -1 (%syscall +sys-landlock-add-rule+ ruleset
+                                                  +landlock-rule-path-beneath+ attr 0))
+                              (let ((errno (sb-alien:get-errno)))
+                                ;; EBADFD: a file Landlock takes no rule for (an internal or
+                                ;; private inode, e.g. under /dev). Left out: that only grants
+                                ;; less.
+                                (unless (= errno +ebadfd+)
+                                  (fail "landlock_add_rule (path ~a): ~a (errno ~d)"
+                                        ns (strerror errno) errno)))))
                        (%close fd)))))
       (let ((network (prepared-network p))
             (port-attr (prepared-port-attr p)))
@@ -507,6 +563,8 @@
   (when (prepared-unshare p)
     (ensure-single-threaded)
     (commit-namespaces p))
+  (when (prepared-new-session p)
+    (commit-new-session p))
   (commit-rlimits p)
   (with-step ("no_new_privs")
     (check (%prctl +pr-set-no-new-privs+ 1 0 0 0) "prctl(PR_SET_NO_NEW_PRIVS)"))
@@ -551,7 +609,7 @@ read-only: exactly what the masks need. This process exits after the probe."
           (plan (list :abi 0 :unshare '(:user :mount :net)
                       :masks (list (list :tmpfs "/tmp/")
                                    (list :null (sb-ext:native-namestring script)))
-                      :network :allow))
+                      :network :allow :unix-sockets :allow))
           (p (prepare plan '("/bin/true"))))
      (ensure-single-threaded)
      (commit-namespaces p)

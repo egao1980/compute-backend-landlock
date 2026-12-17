@@ -18,7 +18,7 @@
 (defunix launch-bwrap
   (with-tree (root)
     (let ((b (make-landlock-backend :host (full-host))))
-      (sc:with-confined-launch (l b (area-confinement root) '("/bin/echo" "hi"))
+      (sc:with-confined-launch (l b (area-confinement root :network :allow) '("/bin/echo" "hi"))
         (let ((argv (sc:confined-launch-argv l))
               (tmp (sc:confined-launch-tmp l)))
           (ok (equal "/usr/bin/bwrap" (first argv)))
@@ -27,9 +27,21 @@
                      (subseq argv 0 (- (length argv) 2)))
               "exactly BWRAP-ARGV, then the command")
           (ok (tail-p '("--" "/bin/echo" "hi") argv))
-          (ok (null (plan-in argv)) "no trampoline without limits or ports")
+          (ok (null (plan-in argv)) "no trampoline for NETWORK :ALLOW without limits or ports")
           (ok (equal "bwrap" (env-value l "STACK_COMPUTE_CONFINEMENT")))
           (ok (equal (uiop:native-namestring tmp) (env-value l "TMPDIR"))))))))
+
+(defunix launch-bwrap-network-none-chains
+  (with-tree (root)
+    (let ((b (make-landlock-backend :host (full-host))))
+      (sc:with-confined-launch (l b (area-confinement root) '("/bin/echo" "hi"))
+        (let* ((argv (sc:confined-launch-argv l))
+               (plan (plan-in argv)))
+          (ok (equal "/usr/bin/bwrap" (first argv)))
+          (ok (member "--unshare-net" argv :test #'string=))
+          (ok (and plan (eq :deny (getf plan :unix-sockets)))
+              "the chained trampoline refuses Unix sockets (#3)")
+          (ok (tail-p '("--" "/bin/echo" "hi") argv)))))))
 
 (defunix launch-landlock
   (with-tree (root)

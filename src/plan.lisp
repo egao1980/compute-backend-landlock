@@ -15,13 +15,18 @@
 ;;;   :ABI      the host's Landlock ABI (the ruleset handles exactly ABI-FS-ACCESS,
 ;;;             ABI-NET-ACCESS when :NETWORK is a port list, ABI-SCOPES)
 ;;;   :RULES    ((namestring . rights) …) path-beneath rules, NIL when CHAINED.
-;;;             READ :ALL → ("/" . read rights). READ :SYSTEM → each existing entry of
-;;;             SYSTEM-READ-PATHS, READABLE and the trampoline script, :READ rights.
-;;;             Then each WRITABLE, the private TMP, the system temp directory for TMP
-;;;             :SHARED: :WRITE rights. Then each existing +DEVICE-PATHS+ file: :DEVICE
-;;;             rights. Rights from LANDLOCK-RIGHTS-FOR (ABI, FILE for non-directories).
-;;;             ABI < 2: no :REFER anywhere, so the kernel refuses every cross-directory
-;;;             rename and link (the rename/hardlink laws hold by refusal).
+;;;             READ :ALL → ("/" . :READ-DIR) and each entry of / but /dev/, read
+;;;             rights. READ :SYSTEM → each existing entry of SYSTEM-READ-PATHS but
+;;;             /dev/, READABLE and the trampoline script, :READ rights. Both: then
+;;;             /dev/'s entries but terminals (/dev/tty…, /dev/pts/, /dev/console,
+;;;             /dev/ptmx) and +DEVICE-PATHS+, read rights: Landlock cannot subtract,
+;;;             so the user's terminals stay out of the allow-list (compute-protocol
+;;;             0.6.0). Then each WRITABLE, the private TMP, the system temp directory
+;;;             for TMP :SHARED: :WRITE rights. Then each existing +DEVICE-PATHS+ file:
+;;;             :DEVICE rights. Rights from LANDLOCK-RIGHTS-FOR (ABI, FILE for
+;;;             non-directories). ABI < 2: no :REFER anywhere, so the kernel refuses
+;;;             every cross-directory rename and link (the rename/hardlink laws hold by
+;;;             refusal).
 ;;;   :UNSHARE  a subset of (:USER :MOUNT :NET), in that order; NIL when CHAINED or
 ;;;             the host has no user namespaces. :USER whenever :MOUNT or :NET is in it.
 ;;;             :MOUNT when :MASKS is non-empty. :NET for NETWORK :NONE.
@@ -37,11 +42,18 @@
 ;;;             AF_INET, AF_INET6, AF_PACKET fails with EACCES), or (:PORTS p …) for a
 ;;;             port policy (ascending, no duplicates: Landlock TCP connect rules, bind
 ;;;             handled and denied, seccomp refusing SOCK_DGRAM / SOCK_RAW inet sockets)
+;;;   :UNIX-SOCKETS :ALLOW for NETWORK :ALLOW, else :DENY: the seccomp filter refuses
+;;;             socket(AF_UNIX) with EACCES, CHAINED too. Neither Landlock nor a net
+;;;             namespace stops connect(2) to a socket file (a session bus,
+;;;             docker.sock: #3). No seccomp on the host → CONFINEMENT-UNSUPPORTED.
 ;;;   :SCOPES   ABI ≥ 6: (:ABSTRACT-UNIX-SOCKET :SIGNAL), or (:SIGNAL) for NETWORK :ALLOW;
 ;;;             else NIL
 ;;;   :RLIMITS  ((:CPU . seconds) (:AS . bytes) (:FSIZE . bytes) (:NPROC . n)) — the
 ;;;             limits that are set, in this order
 ;;;   :NO-NEW-PRIVS T
+;;;   :NEW-SESSION T  setsid(2): no controlling terminal, so no TIOCSTI into the
+;;;             launcher's terminal (#5). Already a session leader: kept; a
+;;;             process-group leader that cannot setsid drops its terminal (TIOCNOTTY).
 ;;; One more key exists for tests only and TRAMPOLINE-PLAN never writes it:
 ;;;   :SPAWN-THREADS n — the trampoline starts N idle threads before its
 ;;;   single-thread check (so the refusal can be observed).
@@ -52,12 +64,13 @@
 ;;; (/proc/self/task has one entry; stop SBCL's finalizer thread first), then
 ;;; unshare, write setgroups "deny", uid_map/gid_map (same ids), make / rprivate,
 ;;; apply :MASKS (tmpfs mode 0000 then remount read-only; bind /dev/null read-only);
-;;; setrlimit; prctl(PR_SET_NO_NEW_PRIVS); the seccomp filter (:SECCOMP, :PORTS);
-;;; when :RULES or :NETWORK (:PORTS …) or :SCOPES: create the ruleset, add each rule
-;;; whose path exists (O_PATH | O_CLOEXEC), restrict_self; then execvp argv with the
-;;; environment it was given. A setup step that fails → "landlock-exec: <step>:
-;;; <reason>" on stderr, exit +TRAMPOLINE-SETUP-EXIT+, nothing exec'd (never half
-;;; confined). execvp failing → exit +TRAMPOLINE-EXEC-EXIT+.
+;;; :NEW-SESSION; setrlimit; prctl(PR_SET_NO_NEW_PRIVS); the seccomp filter
+;;; (:SECCOMP, :PORTS, :UNIX-SOCKETS :DENY); when :RULES or :NETWORK (:PORTS …) or
+;;; :SCOPES: create the ruleset, add each rule whose path exists (O_PATH |
+;;; O_CLOEXEC), restrict_self; then execvp argv with the environment it was given. A
+;;; setup step that fails → "landlock-exec: <step>: <reason>" on stderr, exit
+;;; +TRAMPOLINE-SETUP-EXIT+, nothing exec'd (never half confined). execvp failing →
+;;; exit +TRAMPOLINE-EXEC-EXIT+. A plan without :UNIX-SOCKETS counts as :DENY.
 ;;; `… --script landlock-exec.lisp --probe` prints one plist to stdout and exits 0:
 ;;; (:abi n :user-namespaces-p b :seccomp-p b :arch kw) — the namespace check runs
 ;;; in that probe process (unshare, maps, a tmpfs mount, a net namespace).
@@ -132,6 +145,54 @@
 (defun %mask-for (ns)
   (list (if (%dir-ns-p ns) :tmpfs :null) ns))
 
+(defun %terminal-entry-p (ns)
+  "NS (a physical namestring) is a terminal (/dev/tty, /dev/tty…, /dev/console), the
+pty directory or the pty master multiplexer: the user's terminals stay closed
+\(compute-protocol 0.6.0)."
+  (let ((bare (string-right-trim "/" ns)))
+    (or (uiop:string-prefix-p "/dev/tty" bare)
+        (uiop:string-prefix-p "/dev/pts/" ns)
+        (member bare '("/dev/console" "/dev/ptmx" "/dev/pts") :test #'string=))))
+
+(defun %dir-entries (dir)
+  "The entries of the directory namestring DIR (not followed), as native namestrings."
+  (let ((d (uiop:parse-native-namestring dir :ensure-directory t)))
+    (and (uiop:directory-exists-p d)
+         (mapcar #'uiop:native-namestring
+                 (append (uiop:subdirectories d) (uiop:directory-files d))))))
+
+(defun %dev-read-namestrings ()
+  "/dev/ as read entries: each entry but terminals and +DEVICE-PATHS+ (those get :DEVICE
+rules), resolved (physical), kept only when it still names something under /dev/ that is
+no terminal (/dev/stdin may lead to the planning image's terminal, /dev/fd to its /proc
+fds)."
+  (let ((devices (%existing-namestrings sc:+device-paths+)))
+    (loop for ns in (remove-if #'%terminal-entry-p (%dir-entries "/dev/"))
+          for physical = (%existing-ns ns)
+          when (and physical
+                    (uiop:string-prefix-p "/dev/" physical)
+                    (not (%terminal-entry-p physical))
+                    (not (member physical devices :test #'string=)))
+            collect physical)))
+
+(defun %read-namestrings (resolved)
+  "The read entries of RESOLVED, physical, no duplicates. READ :ALL → each entry of /
+but /dev/; READ :SYSTEM → SYSTEM-READ-PATHS but /dev/, READABLE and the trampoline
+script. Then /dev/ without its terminals (%DEV-READ-NAMESTRINGS). Landlock cannot
+subtract, so terminals are left out of the allow-list instead of a / or /dev/ rule."
+  (let ((dev-p (lambda (ns) (string= "/dev/" ns))))
+    (remove-duplicates
+     (append
+      (remove-if dev-p
+                 (%existing-namestrings
+                  (if (eq (sc:confinement-read resolved) :all)
+                      (remove-if dev-p (%dir-entries "/"))
+                      (append (sc:system-read-paths)
+                              (sc:confinement-readable resolved)
+                              (list (trampoline-pathname))))))
+      (%dev-read-namestrings))
+     :test #'string= :from-end t)))
+
 (defun %write-namestrings (resolved tmp)
   "WRITABLE, then the private TMP, then the system temp directory (TMP :SHARED)."
   (%existing-namestrings
@@ -162,13 +223,9 @@
 kernel refuses an empty rule)."
   (let ((entries
           (append
-           (mapcar (lambda (ns) (cons ns :read))
-                   (if (eq (sc:confinement-read resolved) :all)
-                       (list "/")
-                       (%existing-namestrings
-                        (append (sc:system-read-paths)
-                                (sc:confinement-readable resolved)
-                                (list (trampoline-pathname))))))
+           (when (eq (sc:confinement-read resolved) :all)
+             (list (cons "/" :list)))
+           (mapcar (lambda (ns) (cons ns :read)) (%read-namestrings resolved))
            (mapcar (lambda (ns) (cons ns :write)) (%write-namestrings resolved tmp))
            (mapcar (lambda (ns) (cons ns :device))
                    (%existing-namestrings sc:+device-paths+)))))
@@ -200,12 +257,17 @@ trampoline runs inside bwrap, which already built the file view and the network
 namespace (:RULES, :UNSHARE, :MASKS NIL; NETWORK :NONE → :ALLOW)."
   (let* ((abi (host-landlock-abi host))
          (network (sc:confinement-network resolved))
+         (unix (if (eq network :allow) :allow :deny))
          (rules (unless chained (%trampoline-rules resolved abi tmp)))
          (masks (unless chained (%trampoline-masks resolved rules)))
          (net (%trampoline-network network host chained)))
     (when (and masks (not (%userns-p host)))
       ;; Landlock cannot subtract: never an unmasked secret.
       (error 'sc:confinement-unsupported :missing '(:deny-read)))
+    (when (and (eq unix :deny) (not (%seccomp-p host)))
+      ;; Only seccomp refuses socket(AF_UNIX): never an open session bus (#3).
+      (error 'sc:confinement-unsupported
+             :missing (list (if (eq network :none) :network-none :network-ports))))
     (let* ((mount (and masks t))
            (unshare-net (eq net :namespace))
            (unshare (when (and (not chained) (%userns-p host) (or mount unshare-net))
@@ -215,10 +277,12 @@ namespace (:RULES, :UNSHARE, :MASKS NIL; NETWORK :NONE → :ALLOW)."
             :unshare unshare
             :masks masks
             :network net
+            :unix-sockets unix
             :scopes (when (>= abi 6)
                       (if (eq network :allow) (list :signal) (abi-scopes abi)))
             :rlimits (%rlimits resolved)
-            :no-new-privs t))))
+            :no-new-privs t
+            :new-session t))))
 
 (defun trampoline-argv (plan &key (runtime #+sbcl sb-ext:*runtime-pathname* #-sbcl nil)
                                   (core #+sbcl sb-ext:*core-pathname* #-sbcl nil)
@@ -236,10 +300,11 @@ follows it."
 
 (defun chain-trampoline-p (resolved host)
   "True when bwrap alone cannot enforce RESOLVED on HOST and the trampoline is chained
-inside it: a limit is set, or the network is a port policy."
+inside it: a limit is set, or the network is not :ALLOW (a port policy, or the Unix
+socket filter, #3)."
   (declare (ignore host))
   (and (or (%rlimits resolved)
-           (%port-policy-p (sc:confinement-network resolved)))
+           (not (eq :allow (sc:confinement-network resolved))))
        t))
 
 ;;; bwrap

@@ -175,3 +175,166 @@ the bwrap job)."
                                 '("/bin/sh" "-c" "echo ran"))))
         (ok (eql 0 (sc:sandbox-result-exit-code r)) (sc:sandbox-result-stderr r))
         (ok (equal (format nil "ran~%") (sc:sandbox-result-stdout r)))))))
+
+;;; 2026-12-17 review (compute-backend-landlock#3, #4, #5). Each runs under every
+;;; mechanism the CI job has, READ :ALL (no deny entries, so no namespaces needed) and
+;;; READ :SYSTEM.
+
+(defun python3 ()
+  (uiop:file-exists-p "/usr/bin/python3"))
+
+#+(and sbcl unix)
+(defun call-with-unix-listener (path fn)
+  "FN with a stream Unix socket listening on PATH (nothing accepts: the kernel completes
+a connect up to the backlog)."
+  (let ((s (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+    (unwind-protect
+         (progn (sb-bsd-sockets:socket-bind s path)
+           (sb-bsd-sockets:socket-listen s 8)
+           (funcall fn))
+      (sb-bsd-sockets:socket-close s)
+      (ignore-errors (delete-file path)))))
+
+(defparameter +unix-connect-script+
+  "import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+print('connected')")
+
+(deflinux unix-socket-outside-refused
+  ;; #3: a pathname Unix socket outside WRITABLE (a session bus, docker.sock) is not
+  ;; connectable unless NETWORK :ALLOW, under both mechanisms.
+  #-(and sbcl unix) (skip "the listener uses sb-bsd-sockets local sockets")
+  #+(and sbcl unix)
+  (if (not (python3))
+      (skip "no /usr/bin/python3 for the client")
+      (with-mechanisms (b)
+        (with-tree (root)
+          (let ((path (uiop:native-namestring (sub root "outside/bus"))))
+            (call-with-unix-listener
+             path
+             (lambda ()
+               (flet ((run (read network)
+                        (sc:run-confined b (area-confinement root :read read :network network
+                                                                  :deny-read nil)
+                                         (list "/usr/bin/python3" "-c" +unix-connect-script+ path))))
+                 (dolist (read '(:all :system))
+                   (let ((r (run read :none)))
+                     (ok (not (search "connected" (sc:sandbox-result-stdout r)))
+                         (format nil "read ~(~a~), network :none: refused (~a)" read
+                                 (sc:sandbox-result-stderr r)))
+                     (ok (search "Error" (sc:sandbox-result-stderr r))
+                         "python ran and its connect failed (not an exec failure)")))
+                 (let ((r (run :all :allow)))
+                   (ok (search "connected" (sc:sandbox-result-stdout r))
+                       (format nil "control: NETWORK :ALLOW connects (~a)"
+                               (sc:sandbox-result-stderr r))))))))))))
+
+(deflinux truncate-outside-writable-refused
+  ;; #4: on ABI ≥ 3 truncate(2) outside WRITABLE fails (below 3 the :landlock
+  ;; mechanism is not offered).
+  (with-mechanisms (b)
+    (with-tree (root)
+      (let* ((victim (uiop:native-namestring (sub root "outside/victim")))
+             (r (sc:run-confined b (area-confinement root :read :all :deny-read nil)
+                                 (list "/bin/sh" "-c" "echo ran; exec truncate -s 0 \"$1\"" "sh"
+                                       victim))))
+        (ok (uiop:string-prefix-p "ran" (sc:sandbox-result-stdout r)) (sc:sandbox-result-stderr r))
+        (ok (not (eql 0 (sc:sandbox-result-exit-code r))))
+        (ok (equal "original" (uiop:read-file-string victim)) "the file is intact")))))
+
+#+(and sbcl unix)
+(defun call-with-pty (fn)
+  "FN on the slave path of a fresh pty (posix_openpt), master held open meanwhile."
+  (let ((fd (sb-alien:alien-funcall
+             (sb-alien:extern-alien "posix_openpt" (function sb-alien:int sb-alien:int))
+             (logior 2 #o400))))           ; O_RDWR | O_NOCTTY
+    (when (minusp fd)
+      (error "posix_openpt failed"))
+    (unwind-protect
+         (progn
+           (sb-alien:alien-funcall
+            (sb-alien:extern-alien "grantpt" (function sb-alien:int sb-alien:int)) fd)
+           (sb-alien:alien-funcall
+            (sb-alien:extern-alien "unlockpt" (function sb-alien:int sb-alien:int)) fd)
+           (funcall fn (sb-alien:alien-funcall
+                        (sb-alien:extern-alien "ptsname" (function sb-alien:c-string sb-alien:int))
+                        fd)))
+      (sb-alien:alien-funcall
+       (sb-alien:extern-alien "close" (function sb-alien:int sb-alien:int)) fd))))
+
+(deflinux terminal-not-readable
+  ;; #5 (compute-protocol 0.6.0): another terminal is the user's; no confinement
+  ;; without :TERMINAL opens one, under READ :ALL or READ :SYSTEM.
+  #-(and sbcl unix) (skip "the pty is made with sb-alien")
+  #+(and sbcl unix)
+  (with-mechanisms (b)
+    (with-tree (root)
+      (call-with-pty
+       (lambda (slave)
+         (dolist (read '(:all :system))
+           (let ((r (sc:run-confined b (area-confinement root :read read :deny-read nil)
+                                     (list "/bin/sh" "-c" "echo ran; exec 3<\"$1\" && echo opened"
+                                           "sh" slave))))
+             (ok (uiop:string-prefix-p "ran" (sc:sandbox-result-stdout r))
+                 (sc:sandbox-result-stderr r))
+             (ok (not (search "opened" (sc:sandbox-result-stdout r)))
+                 (format nil "read ~(~a~): ~a not opened" read slave)))))))))
+
+(defparameter +ctty-harness+
+  "import os, pty, sys
+argv = open(sys.argv[1], 'rb').read().split(b'\\0')[:-1]
+env = dict(e.split(b'=', 1) for e in open(sys.argv[2], 'rb').read().split(b'\\0')[:-1])
+pid, fd = pty.fork()
+if pid == 0:
+    p = os.fork()
+    if p == 0:
+        if sys.argv[3] == 'pgrp':
+            os.setpgid(0, 0)
+        os.execve(argv[0], argv, env)
+    _, st = os.waitpid(p, 0)
+    os._exit(os.waitstatus_to_exitcode(st))
+out = b''
+while True:
+    try:
+        d = os.read(fd, 4096)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode(errors='replace'))"
+  "Python: run the launch argv (file 1, NUL-separated) with exactly the env (file 2) in a
+session whose controlling terminal is a fresh pty, as a non-leader (\"plain\") or as a
+process-group leader (\"pgrp\", what process-protocol's process groups make); print what
+it wrote on the pty.")
+
+(defun write-nul-separated (path strings)
+  (with-open-file (s path :direction :output :if-exists :supersede :external-format :utf-8)
+    (dolist (x strings)
+      (write-string x s)
+      (write-char (code-char 0) s))))
+
+(deflinux command-has-no-controlling-terminal
+  ;; #5: the launcher's controlling terminal does not reach the command (no TIOCSTI into
+  ;; it): setsid, or TIOCNOTTY for a process-group leader. tty_nr in /proc/self/stat
+  ;; is 0 without a controlling terminal.
+  (if (not (python3))
+      (skip "no /usr/bin/python3 for the pty harness")
+      (with-mechanisms (b)
+        (with-tree (root)
+          (sc:with-confined-launch (l b (area-confinement root :read :all :deny-read nil)
+                                      '("/bin/sh" "-c" "echo tty=$(cut -d' ' -f7 /proc/self/stat)"))
+            (let ((argv-file (uiop:native-namestring (sub root "argv")))
+                  (env-file (uiop:native-namestring (sub root "env"))))
+              (write-nul-separated argv-file (sc:confined-launch-argv l))
+              (write-nul-separated env-file (mapcar (lambda (e) (format nil "~a=~a" (car e) (cdr e)))
+                                                    (sc:confined-launch-env l)))
+              (dolist (mode '("plain" "pgrp"))
+                (let ((out (uiop:run-program (list "/usr/bin/python3" "-c" +ctty-harness+
+                                                   argv-file env-file mode)
+                                             :directory (sc:confined-launch-directory l)
+                                             :output :string :error-output :output
+                                             :ignore-error-status t)))
+                  (ok (search "tty=0" out) (format nil "~a: ~a" mode out))))))))))

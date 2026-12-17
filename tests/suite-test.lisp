@@ -20,24 +20,26 @@
   (let ((b (require-mechanism :bwrap '(:bwrap))))
     (when b
       (multiple-value-bind (ran skipped) (run-landlock-suite b :bwrap)
-        (ok (= 21 (length ran)) "every law runs: bwrap has :deny-read and :read-system")
-        (ok (null skipped))))))
+        (ok (plusp (length ran)))
+        (ok (null skipped) "every law runs: bwrap has :deny-read and :read-system")))))
 
 (deflinux suite-landlock
+  ;; No law count: compute-protocol's suite grows (21 laws in 0.3, 24 in 0.6).
   (let ((b (require-mechanism :landlock '(:bwrap :landlock :restricted))))
     (when b
       (multiple-value-bind (ran skipped) (run-landlock-suite b :landlock)
+        (ok (plusp (length ran)))
         (if (host-user-namespaces-p (landlock-backend-host b))
             (progn
               (ok (sc:confinement-supports-p b :deny-read))
-              (ok (= 21 (length ran)))
               (ok (null skipped)))
             (progn
               (ok (not (sc:confinement-supports-p b :deny-read))
                   "no mount namespace: :deny-read absent, never faked")
-              (ok (equal '(:secret-read :outside-read-all) skipped)
-                  "read-system base: the deny-read and read-all cases skip")
-              (ok (= 19 (length ran)))))))))
+              (ok (and skipped
+                       (subsetp skipped '(:secret-read :secret-read-other-case :outside-read-all)))
+                  (format nil "read-system base: only the deny-read and read-all cases skip ~s"
+                          skipped))))))))
 
 (deflinux suite-restricted-mode
   (if (eq (ci-mode) :restricted)

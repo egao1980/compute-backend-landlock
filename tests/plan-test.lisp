@@ -2,7 +2,8 @@
 
 ;;; Trampoline plans from confinements: pure (described hosts), every Unix.
 
-(defparameter +plan-keys+ '(:abi :rules :unshare :masks :network :scopes :rlimits :no-new-privs))
+(defparameter +plan-keys+ '(:abi :rules :unshare :masks :network :unix-sockets :scopes :rlimits
+                            :no-new-privs :new-session))
 
 (defun tmp-of (root)
   "A stand-in private temp directory inside ROOT (exists, physical)."
@@ -13,13 +14,32 @@
     (let ((plan (trampoline-plan (area-confinement root) (full-host) (tmp-of root))))
       (ok (equal +plan-keys+ (plan-keys plan)) "every key, in order")
       (ok (= 6 (getf plan :abi)))
-      (ok (eq t (getf plan :no-new-privs))))))
+      (ok (eq t (getf plan :no-new-privs)))
+      (ok (eq t (getf plan :new-session)) "no controlling terminal (#5)"))))
+
+(defun terminal-ns-p (ns)
+  "NS is a terminal device or the pty directory (compute-protocol 0.6.0: terminals are
+the user's)."
+  (or (uiop:string-prefix-p "/dev/tty" ns) (uiop:string-prefix-p "/dev/pts/" ns)
+      (member ns '("/dev/pts" "/dev/console" "/dev/ptmx") :test #'string=)))
+
+(defun reads-terminal-p (plan)
+  "Some rule of PLAN grants READ-FILE on a terminal, on /dev/ or on /."
+  (some (lambda (rule)
+          (and (member :read-file (cdr rule))
+               (or (terminal-ns-p (car rule))
+                   (member (car rule) '("/" "/dev/") :test #'string=))))
+        (getf plan :rules)))
 
 (defunix plan-read-all-rules
   (with-tree (root)
     (let* ((tmp (tmp-of root))
            (plan (trampoline-plan (area-confinement root) (full-host) tmp)))
-      (ok (equal '(:execute :read-file :read-dir) (rule-for plan "/")) "/ readable")
+      (ok (equal '(:read-dir) (rule-for plan "/")) "/: listing only (#5)")
+      (ok (equal '(:execute :read-file :read-dir) (rule-for plan (ns "/usr/")))
+          "each top-level entry but /dev/ readable")
+      (ok (eq :none (rule-for plan "/dev/")) "no rule on /dev/ itself")
+      (ok (not (reads-terminal-p plan)) "no terminal readable (#5)")
       (ok (equal +abi6-all-fs+ (rule-for plan (ns (sub root "area/")))) "area: every right")
       (ok (equal +abi6-all-fs+ (rule-for plan (ns tmp))) "private tmp: every right")
       (ok (equal '(:write-file :read-file :truncate :ioctl-dev) (rule-for plan (ns "/dev/null")))
@@ -33,7 +53,10 @@
            (plan (trampoline-plan c (full-host) (tmp-of root))))
       (ok (eq :none (rule-for plan "/")) "no / rule")
       (dolist (p (sc:system-read-paths))
-        (ok (equal '(:execute :read-file :read-dir) (rule-for plan (ns p))) (ns p)))
+        (unless (string= "/dev/" (ns p))
+          (ok (equal '(:execute :read-file :read-dir) (rule-for plan (ns p))) (ns p))))
+      (ok (eq :none (rule-for plan "/dev/")) "/dev/ is split: terminals left out (#5)")
+      (ok (not (reads-terminal-p plan)) "no terminal readable (#5)")
       (ok (equal '(:execute :read-file :read-dir) (rule-for plan (ns (sub root "ro/")))))
       (ok (equal '(:execute :read-file) (rule-for plan (ns (sub root "outside/victim"))))
           "a readable file: file rights only")
@@ -120,6 +143,43 @@
           (ok (equal unshare (getf plan :unshare)))))
       (skip "Unix paths")))
 
+(deftest-parametrize plan-unix-sockets
+    ((host network chained expected)
+     :ids ("none-namespace" "none-seccomp" "allow" "ports" "none-chained" "allow-chained")
+     ((full-host) :none nil :deny)
+     ((restricted-host) :none nil :deny)
+     ((full-host) :allow nil :allow)
+     ((full-host) (ports-policy 443) nil :deny)
+     ((full-host) :none t :deny)
+     ((full-host) :allow t :allow))
+  (if (uiop:os-unix-p)
+      (with-tree (root)
+        (ok (eq expected
+                (getf (trampoline-plan (area-confinement root :read :system :network network
+                                                              :deny-read nil)
+                                       host (tmp-of root) :chained chained)
+                      :unix-sockets))
+            "Unix-domain sockets only with NETWORK :ALLOW, as on Seatbelt (#3)"))
+      (skip "Unix paths")))
+
+(deftest-parametrize plan-unix-sockets-need-seccomp
+    ((network missing)
+     :ids ("none" "ports")
+     (:none '(:network-none))
+     ((ports-policy 443) '(:network-ports)))
+  (if (uiop:os-unix-p)
+      (with-tree (root)
+        (ok (equal missing
+                   (handler-case
+                       (progn (trampoline-plan (area-confinement root :read :system :network network
+                                                                      :deny-read nil)
+                                               (host :landlock-abi 6 :user-namespaces-p t)
+                                               (tmp-of root))
+                         :planned)
+                     (sc:confinement-unsupported (e) (sc:confinement-unsupported-missing e))))
+            "no seccomp: Unix sockets cannot be refused, so the plan is refused (#3)"))
+      (skip "Unix paths")))
+
 (deftest-parametrize plan-scopes
     ((abi network scopes)
      :ids ("abi6-none" "abi6-allow" "abi5")
@@ -200,7 +260,8 @@
 
 (deftest plan-print-read-round-trip
   (let ((plan '(:abi 4 :rules (("/usr/" :execute :read-file :read-dir)) :unshare nil :masks nil
-                :network (:ports 80) :scopes nil :rlimits ((:cpu . 1)) :no-new-privs t)))
+                :network (:ports 80) :unix-sockets :deny :scopes nil :rlimits ((:cpu . 1))
+                :no-new-privs t :new-session t)))
     (ok (stringp (print-trampoline-plan plan)))
     (ok (equal plan (read-trampoline-plan (print-trampoline-plan plan))))))
 
@@ -223,13 +284,14 @@
 
 (deftest-parametrize chain-trampoline
     ((keys expected)
-     :ids ("plain" "allow" "cpu-limit" "process-limit" "ports")
-     ('() nil)
+     :ids ("none" "allow" "cpu-limit" "process-limit" "ports")
+     ('() t)
      ('(:network :allow) nil)
-     ('(:cpu-limit 3) t)
-     ('(:process-limit 30) t)
+     ('(:network :allow :cpu-limit 3) t)
+     ('(:network :allow :process-limit 30) t)
      ((list :network (ports-policy 443)) t))
   (if (uiop:os-unix-p)
       (with-tree (root)
-        (ok (eq expected (and (chain-trampoline-p (apply #'area-confinement root keys) (full-host)) t))))
+        (ok (eq expected (and (chain-trampoline-p (apply #'area-confinement root keys) (full-host)) t))
+            "NETWORK :NONE chains too: bwrap has no Unix socket filter (#3)"))
       (skip "Unix paths")))

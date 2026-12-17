@@ -58,12 +58,15 @@ path that BINDS (an argv fragment) already binds."
     (let* ((tmp (tmp-of root))
            (area (bns (sub root "area/")))
            (ro (bns (sub root "ro/")))
+           (script (bns (trampoline-pathname)))
            (c (area-confinement root :read :system
                                      :deny-read (list (sub root "ro/hidden/") (sub root "secrets/")))))
       (ok (equal (append +bwrap-head+
                          '("--unshare-net")
                          (system-binds)
                          (list "--ro-bind" ro ro)
+                         ;; NETWORK :NONE chains the trampoline (its Unix socket filter, #3).
+                         (list "--ro-bind" script script)
                          (system-symlinks (system-binds))
                          (list "--dev" "/dev" "--proc" "/proc"
                                "--bind" area area
@@ -94,6 +97,14 @@ path that BINDS (an argv fragment) already binds."
                             (sub root "area/") (tmp-of root)))
           (script (bns (trampoline-pathname))))
       (ok (search (list "--ro-bind" script script) argv :test #'equal)))))
+
+(defunix bwrap-network-allow-read-system-unchained
+  (with-tree (root)
+    (let ((argv (bwrap-argv (area-confinement root :read :system :network :allow :deny-read nil)
+                            (full-host) (sub root "area/") (tmp-of root)))
+          (script (bns (trampoline-pathname))))
+      (ok (not (search (list "--ro-bind" script script) argv :test #'equal))
+          "NETWORK :ALLOW, no limits: bwrap alone"))))
 
 (defunix bwrap-start-directory
   (with-tree (root)

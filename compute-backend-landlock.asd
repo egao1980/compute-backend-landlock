@@ -1,14 +1,14 @@
 (defsystem "compute-backend-landlock"
-  :version "0.1.0"
+  :version "0.2.0"
   :description "Confining compute-protocol backend for Linux: bubblewrap when installed, else a Landlock trampoline (Landlock + seccomp + user/mount/net namespaces)"
   :author "Nikolai Matiushev"
   :license "MIT"
   ;; No foreign library: the in-image ABI probe and the trampoline use
   ;; sb-alien into libc (syscall, prctl, setrlimit, mount, execve). bwrap runs
   ;; as a program through process-protocol.
-  :depends-on ((:version "compute-protocol" "0.3.2")
-               (:version "process-protocol" "0.4.1")
-               (:version "process-backend-uiop" "0.3.1")
+  :depends-on ((:version "compute-protocol" "0.6.0")
+               (:version "process-protocol" "0.10.1")
+               (:version "process-backend-uiop" "0.4.0")
                "uiop")
   :serial t
   :pathname "src"
@@ -25,6 +25,7 @@
 (defsystem "compute-backend-landlock/tests"
   :depends-on ("compute-backend-landlock"
                (:feature :sbcl "compute-protocol/confinement-suite")
+               (:feature :sbcl (:require "sb-bsd-sockets"))
                "rove"
                "uiop")
   :pathname "tests"
