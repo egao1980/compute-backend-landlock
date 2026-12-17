@@ -175,3 +175,121 @@ the bwrap job)."
                                 '("/bin/sh" "-c" "echo ran"))))
         (ok (eql 0 (sc:sandbox-result-exit-code r)) (sc:sandbox-result-stderr r))
         (ok (equal (format nil "ran~%") (sc:sandbox-result-stdout r)))))))
+
+;;; 2026-12-17 review (compute-backend-landlock#3, #4, #5). Each runs under every
+;;; mechanism the CI job has, READ :ALL (no deny entries, so no namespaces needed) and
+;;; READ :SYSTEM.
+
+(defun python3 ()
+  (uiop:file-exists-p "/usr/bin/python3"))
+
+#+sbcl
+(defun call-with-unix-listener (path fn)
+  "FN with a stream Unix socket listening on PATH (nothing accepts: the kernel completes
+a connect up to the backlog)."
+  (let ((s (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+    (unwind-protect
+         (progn (sb-bsd-sockets:socket-bind s path)
+           (sb-bsd-sockets:socket-listen s 8)
+           (funcall fn))
+      (sb-bsd-sockets:socket-close s)
+      (ignore-errors (delete-file path)))))
+
+(defparameter +unix-connect-script+
+  "import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+print('connected')")
+
+(deflinux unix-socket-outside-refused
+  ;; #3: a pathname Unix socket outside WRITABLE (a session bus, docker.sock) is not
+  ;; connectable unless NETWORK :ALLOW, under both mechanisms.
+  #-sbcl (skip "the listener uses sb-bsd-sockets")
+  #+sbcl
+  (if (not (python3))
+      (skip "no /usr/bin/python3 for the client")
+      (with-mechanisms (b)
+        (with-tree (root)
+          (let ((path (uiop:native-namestring (sub root "outside/bus"))))
+            (call-with-unix-listener
+             path
+             (lambda ()
+               (flet ((run (read network)
+                        (sc:run-confined b (area-confinement root :read read :network network
+                                                                  :deny-read nil)
+                                         (list "/usr/bin/python3" "-c" +unix-connect-script+ path))))
+                 (dolist (read '(:all :system))
+                   (let ((r (run read :none)))
+                     (ok (not (search "connected" (sc:sandbox-result-stdout r)))
+                         (format nil "read ~(~a~), network :none: refused (~a)" read
+                                 (sc:sandbox-result-stderr r)))
+                     (ok (search "Error" (sc:sandbox-result-stderr r))
+                         "python ran and its connect failed (not an exec failure)")))
+                 (let ((r (run :all :allow)))
+                   (ok (search "connected" (sc:sandbox-result-stdout r))
+                       (format nil "control: NETWORK :ALLOW connects (~a)"
+                               (sc:sandbox-result-stderr r))))))))))))
+
+(deflinux truncate-outside-writable-refused
+  ;; #4: on ABI ≥ 3 truncate(2) outside WRITABLE fails (below 3 the :landlock
+  ;; mechanism is not offered).
+  (with-mechanisms (b)
+    (with-tree (root)
+      (let* ((victim (uiop:native-namestring (sub root "outside/victim")))
+             (r (sc:run-confined b (area-confinement root :read :all :deny-read nil)
+                                 (list "/bin/sh" "-c" "echo ran; exec truncate -s 0 \"$1\"" "sh"
+                                       victim))))
+        (ok (uiop:string-prefix-p "ran" (sc:sandbox-result-stdout r)) (sc:sandbox-result-stderr r))
+        (ok (not (eql 0 (sc:sandbox-result-exit-code r))))
+        (ok (equal "original" (uiop:read-file-string victim)) "the file is intact")))))
+
+#+sbcl
+(defun call-with-pty (fn)
+  "FN on the slave path of a fresh pty (posix_openpt), master held open meanwhile."
+  (let ((fd (sb-alien:alien-funcall
+             (sb-alien:extern-alien "posix_openpt" (function sb-alien:int sb-alien:int))
+             (logior 2 #o400))))           ; O_RDWR | O_NOCTTY
+    (when (minusp fd)
+      (error "posix_openpt failed"))
+    (unwind-protect
+         (progn
+           (sb-alien:alien-funcall
+            (sb-alien:extern-alien "grantpt" (function sb-alien:int sb-alien:int)) fd)
+           (sb-alien:alien-funcall
+            (sb-alien:extern-alien "unlockpt" (function sb-alien:int sb-alien:int)) fd)
+           (funcall fn (sb-alien:alien-funcall
+                        (sb-alien:extern-alien "ptsname" (function sb-alien:c-string sb-alien:int))
+                        fd)))
+      (sb-alien:alien-funcall
+       (sb-alien:extern-alien "close" (function sb-alien:int sb-alien:int)) fd))))
+
+(deflinux terminal-not-readable
+  ;; #5 (compute-protocol 0.6.0): another terminal is the user's; no confinement
+  ;; without :TERMINAL opens one, under READ :ALL or READ :SYSTEM.
+  #-sbcl (skip "the pty is made with sb-alien")
+  #+sbcl
+  (with-mechanisms (b)
+    (with-tree (root)
+      (call-with-pty
+       (lambda (slave)
+         (dolist (read '(:all :system))
+           (let ((r (sc:run-confined b (area-confinement root :read read :deny-read nil)
+                                     (list "/bin/sh" "-c" "echo ran; exec 3<\"$1\" && echo opened"
+                                           "sh" slave))))
+             (ok (uiop:string-prefix-p "ran" (sc:sandbox-result-stdout r))
+                 (sc:sandbox-result-stderr r))
+             (ok (not (search "opened" (sc:sandbox-result-stdout r)))
+                 (format nil "read ~(~a~): ~a not opened" read slave)))))))))
+
+(deflinux command-runs-in-a-new-session
+  ;; #5: no controlling terminal is inherited (no TIOCSTI into the launcher's terminal).
+  (if (not (python3))
+      (skip "no /usr/bin/python3")
+      (with-mechanisms (b)
+        (with-tree (root)
+          (let ((r (sc:run-confined b (area-confinement root :read :system :deny-read nil)
+                                    '("/usr/bin/python3" "-c"
+                                      "import os; print(os.getsid(0) == os.getpid())"))))
+            (ok (equal (format nil "True~%") (sc:sandbox-result-stdout r))
+                (format nil "session leader: ~s ~a" (sc:sandbox-result-stdout r)
+                        (sc:sandbox-result-stderr r))))))))
