@@ -183,7 +183,7 @@ the bwrap job)."
 (defun python3 ()
   (uiop:file-exists-p "/usr/bin/python3"))
 
-#+sbcl
+#+(and sbcl unix)
 (defun call-with-unix-listener (path fn)
   "FN with a stream Unix socket listening on PATH (nothing accepts: the kernel completes
 a connect up to the backlog)."
@@ -204,8 +204,8 @@ print('connected')")
 (deflinux unix-socket-outside-refused
   ;; #3: a pathname Unix socket outside WRITABLE (a session bus, docker.sock) is not
   ;; connectable unless NETWORK :ALLOW, under both mechanisms.
-  #-sbcl (skip "the listener uses sb-bsd-sockets")
-  #+sbcl
+  #-(and sbcl unix) (skip "the listener uses sb-bsd-sockets local sockets")
+  #+(and sbcl unix)
   (if (not (python3))
       (skip "no /usr/bin/python3 for the client")
       (with-mechanisms (b)
@@ -243,7 +243,7 @@ print('connected')")
         (ok (not (eql 0 (sc:sandbox-result-exit-code r))))
         (ok (equal "original" (uiop:read-file-string victim)) "the file is intact")))))
 
-#+sbcl
+#+(and sbcl unix)
 (defun call-with-pty (fn)
   "FN on the slave path of a fresh pty (posix_openpt), master held open meanwhile."
   (let ((fd (sb-alien:alien-funcall
@@ -266,8 +266,8 @@ print('connected')")
 (deflinux terminal-not-readable
   ;; #5 (compute-protocol 0.6.0): another terminal is the user's; no confinement
   ;; without :TERMINAL opens one, under READ :ALL or READ :SYSTEM.
-  #-sbcl (skip "the pty is made with sb-alien")
-  #+sbcl
+  #-(and sbcl unix) (skip "the pty is made with sb-alien")
+  #+(and sbcl unix)
   (with-mechanisms (b)
     (with-tree (root)
       (call-with-pty
@@ -284,8 +284,8 @@ print('connected')")
 (deflinux command-runs-in-a-new-session
   ;; #5: the command is not in the launcher's session, so it cannot reach the launcher's
   ;; controlling terminal (no TIOCSTI into it).
-  #-sbcl (skip "getsid through sb-alien")
-  #+sbcl
+  #-(and sbcl unix) (skip "getsid through sb-alien")
+  #+(and sbcl unix)
   (if (not (python3))
       (skip "no /usr/bin/python3")
       (let ((ours (sb-alien:alien-funcall

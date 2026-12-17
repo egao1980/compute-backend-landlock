@@ -100,6 +100,8 @@
 
 (defconstant +enxio+ 6)
 
+(defconstant +ebadfd+ 77)
+
 (defconstant +tiocnotty+ #x5422)
 
 (defconstant +pr-set-seccomp+ 22)
@@ -378,7 +380,7 @@ open). socketpair(2) stays allowed: it reaches no other process."
               :argv (c-argv command)
               :argv0 (c-string (first command))
               :rules (loop for (ns . rights) in rules
-                           collect (cons (c-string ns) (mask-of rights +fs-rights+)))
+                           collect (list (c-string ns) (mask-of rights +fs-rights+) ns))
               :masks (loop for (kind ns) in (getf plan :masks)
                            collect (list (ecase kind ((:tmpfs :null) kind)) (c-string ns) ns)))))
       (when (getf plan :new-session)
@@ -525,19 +527,25 @@ controlling terminal with TIOCNOTTY (none: /dev/tty is ENXIO, nothing to do)."
                                     (prepared-ruleset-size p) 0 0)
                           "landlock_create_ruleset"))
           (attr (prepared-rule-attr p)))
-      (loop for (path . rights) in (prepared-rules p)
+      (loop for (path rights ns) in (prepared-rules p)
             do (let ((fd (%open path (logior +o-path+ +o-cloexec+) 0)))
                  (if (= fd -1)
                      (let ((errno (sb-alien:get-errno)))
                        (unless (= errno +enoent+)   ; a rule whose path is gone: skipped
-                         (fail "open rule path: ~a (errno ~d)" (strerror errno) errno)))
+                         (fail "open rule path ~a: ~a (errno ~d)" ns (strerror errno) errno)))
                      (unwind-protect
                           (progn
                             (poke attr 0 8 rights)
                             (poke attr 8 4 fd)
-                            (check (%syscall +sys-landlock-add-rule+ ruleset
-                                             +landlock-rule-path-beneath+ attr 0)
-                                   "landlock_add_rule (path)"))
+                            (when (= -1 (%syscall +sys-landlock-add-rule+ ruleset
+                                                  +landlock-rule-path-beneath+ attr 0))
+                              (let ((errno (sb-alien:get-errno)))
+                                ;; EBADFD: a file Landlock takes no rule for (an internal or
+                                ;; private inode, e.g. under /dev). Left out: that only grants
+                                ;; less.
+                                (unless (= errno +ebadfd+)
+                                  (fail "landlock_add_rule (path ~a): ~a (errno ~d)"
+                                        ns (strerror errno) errno)))))
                        (%close fd)))))
       (let ((network (prepared-network p))
             (port-attr (prepared-port-attr p)))
