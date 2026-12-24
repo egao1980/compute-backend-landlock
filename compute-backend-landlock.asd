@@ -26,7 +26,8 @@
   :depends-on ("compute-backend-landlock"
                (:feature :sbcl "compute-protocol/confinement-suite")
                (:feature :sbcl (:require "sb-bsd-sockets"))
-               "rove"
+               (:version "rove" "0.15.1")
+               (:version "rove-fixtures" "0.1.2")
                "uiop")
   :pathname "tests"
   :serial t
