@@ -75,12 +75,12 @@
 
 (defunix launch-restricted-refuses-deny-read
   (with-tree (root)
-    (let ((b (make-landlock-backend :host (restricted-host)))
-          (before (length (stack-compute-dirs))))
-      (ok (equal '(:deny-read)
-                 (handler-case (progn (sc:confine-command b (area-confinement root) '("/bin/true")) :made)
-                   (sc:confinement-unsupported (e) (sc:confinement-unsupported-missing e)))))
-      (ok (= before (length (stack-compute-dirs))) "refused before anything was created"))))
+    (let ((b (make-landlock-backend :host (restricted-host))))
+      (with-own-temp (root)
+        (ok (equal '(:deny-read)
+                   (handler-case (progn (sc:confine-command b (area-confinement root) '("/bin/true")) :made)
+                     (sc:confinement-unsupported (e) (sc:confinement-unsupported-missing e)))))
+        (ok (null (stack-compute-dirs)) "refused before anything was created")))))
 
 (defunix launch-restricted-use-value
   (with-tree (root)
@@ -97,15 +97,19 @@
 
 (defunix launch-plan-refusal-cleans-up
   (with-tree (root)
-    (let ((b (make-landlock-backend :host (restricted-host)))
-          (before (length (stack-compute-dirs))))
-      ;; Passes CHECK-CONFINEMENT (READ :SYSTEM needs no :DENY-READ), refused by the
-      ;; plan: ro/hidden/ cannot be subtracted from ro/ without a mount namespace.
-      (ok (signals (sc:confine-command b (area-confinement root :read :system
-                                                                :deny-read (list (sub root "ro/hidden/")))
-                                       '("/bin/true"))
-                   'sc:confinement-unsupported))
-      (ok (= before (length (stack-compute-dirs))) "the private tmp was removed"))))
+    (let ((b (make-landlock-backend :host (restricted-host))))
+      (with-own-temp (root)
+        ;; Passes CHECK-CONFINEMENT (READ :SYSTEM needs no :DENY-READ), refused by the
+        ;; plan: ro/hidden/ cannot be subtracted from ro/ without a mount namespace.
+        (ok (signals (sc:confine-command b (area-confinement root :read :system
+                                                                  :deny-read (list (sub root "ro/hidden/")))
+                                         '("/bin/true"))
+                     'sc:confinement-unsupported))
+        (ok (null (stack-compute-dirs)) "the private tmp was removed")
+        ;; the directory the check looks at is the one a launch uses
+        (sc:with-confined-launch (l b (area-confinement root :read :system :deny-read '())
+                                    '("/bin/true"))
+          (ok (= 1 (length (stack-compute-dirs))) "a launch that is made has one"))))))
 
 (defunix launch-unavailable-host
   (with-tree (root)
