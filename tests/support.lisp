@@ -141,3 +141,10 @@ listed in REQUIRED-IN a failing assertion and NIL; otherwise a SKIP and NIL."
                      (and (stringp name) (uiop:string-prefix-p "stack-compute-" name)
                           (not (uiop:string-prefix-p "stack-compute-suite-" name)))))
                  (uiop:subdirectories (sc:physical-path (uiop:temporary-directory)))))
+
+(defmacro with-own-temp ((root) &body body)
+  "Run BODY with the temp directory ROOT/tmp/. The system's one also holds the
+private directories of other processes, which come and go (#8)."
+  `(let ((uiop:*temporary-directory* (sub ,root "tmp/")))
+     (ensure-directories-exist uiop:*temporary-directory*)
+     ,@body))
