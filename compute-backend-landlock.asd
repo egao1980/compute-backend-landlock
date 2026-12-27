@@ -1,5 +1,5 @@
 (defsystem "compute-backend-landlock"
-  :version "0.2.0"
+  :version "0.2.1"
   :description "Confining compute-protocol backend for Linux: bubblewrap when installed, else a Landlock trampoline (Landlock + seccomp + user/mount/net namespaces)"
   :author "Nikolai Matiushev"
   :license "MIT"

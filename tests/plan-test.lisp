@@ -282,6 +282,17 @@ the user's)."
   (ok (probe-file (trampoline-pathname)))
   (ok (equal "landlock-exec.lisp" (file-namestring (trampoline-pathname)))))
 
+;;; #2: the trampoline runs in a bare SBCL and must have one thread, so nothing in src/
+;;; starts one. What needs a thread some day takes concurrency-protocol.
+(deftest no-thread-code-in-src
+  (let ((files (directory (merge-pathnames "*.lisp" (asdf:system-relative-pathname
+                                                     "compute-backend-landlock" "src/")))))
+    (ok (<= 8 (length files)))
+    (dolist (file files)
+      (ng (search "sb-thread" (string-downcase
+                               (uiop:read-file-string file :external-format :utf-8)))
+          (file-namestring file)))))
+
 (deftest-parametrize chain-trampoline
     ((keys expected)
      :ids ("none" "allow" "cpu-limit" "process-limit" "ports")

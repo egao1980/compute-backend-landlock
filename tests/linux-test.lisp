@@ -95,10 +95,21 @@ the bwrap job)."
           (ok (eql +trampoline-exec-exit+ (sc:sandbox-result-exit-code r)))
           (ok (search "landlock-exec" (sc:sandbox-result-stderr r))))))))
 
-(defun run-trampoline (plan argv)
-  "Run the trampoline with PLAN directly (no confine-command) → (values stdout stderr exit-code)."
-  (uiop:run-program (append (trampoline-argv plan) argv)
+(defun run-trampoline (plan argv &key (script (trampoline-pathname)))
+  "Run the trampoline (or SCRIPT) with PLAN directly (no confine-command)
+→ (values stdout stderr exit-code)."
+  (uiop:run-program (append (trampoline-argv plan :script script) argv)
                     :output :string :error-output :string :ignore-error-status t))
+
+(defun threaded-trampoline (root idle-threads)
+  "A script in ROOT that starts IDLE-THREADS threads and then is the trampoline: what a
+process with another thread gets. It runs in a bare SBCL without any system."
+  (let ((path (sub root "threaded.lisp")))
+    (with-open-file (s path :direction :output :if-exists :supersede)
+      (format s "(dotimes (i ~d) (sb-thread:make-thread (lambda () (loop (sleep 60)))))~%"
+              idle-threads)
+      (format s "(load ~s)~%" (namestring (trampoline-pathname))))
+    path))
 
 (deflinux trampoline-refuses-threads
   (let ((b (require-mechanism :landlock '(:landlock :bwrap :restricted))))
@@ -106,15 +117,22 @@ the bwrap job)."
       (with-tree (root)
         (let* ((plan (trampoline-plan (area-confinement root :read :system :deny-read nil)
                                       (landlock-backend-host b) nil))
-               (plan (append (list :abi (getf plan :abi) :rules (getf plan :rules)
-                                   :unshare '(:user :net))
-                             (loop for (k v) on plan by #'cddr
-                                   unless (member k '(:abi :rules :unshare)) append (list k v))
-                             (list :spawn-threads 1))))
-          (multiple-value-bind (out err code) (run-trampoline plan '("/bin/true"))
-            (declare (ignore out))
-            (ok (eql +trampoline-setup-exit+ code) "multi-threaded unshare refused")
-            (ok (search "landlock-exec" err) err)))))))
+               (plan (list* :unshare '(:user :net)
+                            (loop for (k v) on plan by #'cddr
+                                  unless (eq k :unshare) append (list k v)))))
+          (flet ((run (idle-threads)
+                   (multiple-value-bind (out err code)
+                       (run-trampoline plan '("/bin/true")
+                                       :script (threaded-trampoline root idle-threads))
+                     (declare (ignore out))
+                     (values code err))))
+            (multiple-value-bind (code err) (run 1)
+              (ok (eql +trampoline-setup-exit+ code) "multi-threaded unshare refused")
+              (ok (search "landlock-exec: threads:" err) err))
+            (multiple-value-bind (code err) (run 0)
+              (when (host-user-namespaces-p (landlock-backend-host b))
+                (ok (eql 0 code) "the same script without the thread runs the command"))
+              (ok (not (search "landlock-exec: threads:" err)) err))))))))
 
 (deflinux trampoline-single-threaded-unshare
   (let ((b (require-mechanism :landlock '(:landlock :bwrap :restricted))))

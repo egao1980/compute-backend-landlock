@@ -580,20 +580,14 @@ controlling terminal with TIOCNOTTY (none: /dev/tty is ENXIO, nothing to do)."
     (%signal +sigpipe+ 0)))
 
 (defun run-plan (plan-string command)
-  (let* ((plan (read-plan plan-string))
-         (spawn (getf plan :spawn-threads)))
-    (when (and (integerp spawn) (plusp spawn))
-      ;; Tests only: idle threads, so the single-thread refusal can be seen.
-      (dotimes (i spawn)
-        (sb-thread:make-thread (lambda () (loop (sleep 60))) :name "landlock-exec idle")))
-    (let ((p (with-step ("prepare") (prepare plan command))))
-      (commit p)
-      (%execvp (prepared-argv0 p) (prepared-argv p))
-      ;; Confined, nothing exec'd.
-      (let ((errno (sb-alien:get-errno)))
-        (say "execvp: ~a: ~a (errno ~d)" (first command)
-             (or (ignore-errors (strerror errno)) "error") errno)
-        (sb-ext:exit :code +exec-exit+ :abort t)))))
+  (let ((p (with-step ("prepare") (prepare (read-plan plan-string) command))))
+    (commit p)
+    (%execvp (prepared-argv0 p) (prepared-argv p))
+    ;; Confined, nothing exec'd.
+    (let ((errno (sb-alien:get-errno)))
+      (say "execvp: ~a: ~a (errno ~d)" (first command)
+           (or (ignore-errors (strerror errno)) "error") errno)
+      (sb-ext:exit :code +exec-exit+ :abort t))))
 
 ;;; --probe: what this kernel lets an unprivileged process do
 

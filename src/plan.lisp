@@ -54,9 +54,6 @@
 ;;;   :NEW-SESSION T  setsid(2): no controlling terminal, so no TIOCSTI into the
 ;;;             launcher's terminal (#5). Already a session leader: kept; a
 ;;;             process-group leader that cannot setsid drops its terminal (TIOCNOTTY).
-;;; One more key exists for tests only and TRAMPOLINE-PLAN never writes it:
-;;;   :SPAWN-THREADS n — the trampoline starts N idle threads before its
-;;;   single-thread check (so the refusal can be observed).
 ;;;
 ;;; THE TRAMPOLINE (landlock-exec.lisp, `runtime --core core --script it --plan
 ;;; <plan> -- argv…`) in this order: read the plan (*READ-EVAL* NIL); when
